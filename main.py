@@ -1,34 +1,66 @@
 
 import os
+import logging
+
 from datetime import datetime, timedelta, timezone
 
 import jwt
+
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from pydantic import BaseModel
 
 
-# Секретний ключ беремо зі змінної середовища
+# ============================================================
+# 1. SECURITY LOGGING
+# ============================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format=(
+        "%(asctime)s | %(levelname)s | "
+        "%(name)s | %(message)s"
+    )
+)
+
+logger = logging.getLogger("sentinel.security")
+
+
+# ============================================================
+# 2. JWT CONFIGURATION
+# ============================================================
+
 JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
 
 if not JWT_SECRET_KEY:
-    raise RuntimeError("JWT_SECRET_KEY environment variable is missing")
+    raise RuntimeError(
+        "JWT_SECRET_KEY environment variable is missing"
+    )
 
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_MINUTES = 30
 
 
+# ============================================================
+# 3. FASTAPI APPLICATION
+# ============================================================
+
 app = FastAPI(
     title="Sentinel Bank API",
-    description="Навчальна лабораторія з кібербезпеки",
-    version="2.0.0"
+    description="Educational Cybersecurity Laboratory",
+    version="2.1.0"
 )
 
 security = HTTPBearer()
 
 
-# Навчальні користувачі.
-# Паролі тут демонстраційні, не для реального застосунку.
+# ============================================================
+# 4. DEMO DATABASE
+# ============================================================
+
+# Demonstration credentials only.
+# Plaintext passwords are NOT suitable for production.
+
 users = {
     101: {
         "username": "pavel",
@@ -41,7 +73,6 @@ users = {
 }
 
 
-# Імітація бази банківських рахунків
 accounts = {
     5001: {
         "account_id": 5001,
@@ -60,12 +91,21 @@ accounts = {
 }
 
 
+# ============================================================
+# 5. REQUEST MODELS
+# ============================================================
+
 class LoginRequest(BaseModel):
     username: str
     password: str
 
 
-def create_access_token(user_id: int):
+# ============================================================
+# 6. JWT TOKEN GENERATION
+# ============================================================
+
+def create_access_token(user_id: int) -> str:
+
     expires_at = datetime.now(timezone.utc) + timedelta(
         minutes=JWT_EXPIRE_MINUTES
     )
@@ -75,19 +115,27 @@ def create_access_token(user_id: int):
         "exp": expires_at
     }
 
-    return jwt.encode(
+    token = jwt.encode(
         payload,
         JWT_SECRET_KEY,
         algorithm=JWT_ALGORITHM
     )
 
+    return token
+
+
+# ============================================================
+# 7. JWT AUTHENTICATION
+# ============================================================
 
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security)
-):
+) -> int:
+
     token = credentials.credentials
 
     try:
+
         payload = jwt.decode(
             token,
             JWT_SECRET_KEY,
@@ -96,7 +144,24 @@ def get_current_user(
 
         user_id = int(payload["sub"])
 
-    except (jwt.InvalidTokenError, KeyError, ValueError):
+    except jwt.ExpiredSignatureError:
+
+        logger.warning(
+            "event=token_expired"
+        )
+
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or expired token",
+            headers={"WWW-Authenticate": "Bearer"}
+        )
+
+    except (jwt.InvalidTokenError, KeyError, ValueError, TypeError):
+
+        logger.warning(
+            "event=token_invalid"
+        )
+
         raise HTTPException(
             status_code=401,
             detail="Invalid or expired token",
@@ -104,6 +169,12 @@ def get_current_user(
         )
 
     if user_id not in users:
+
+        logger.warning(
+            "event=token_user_not_found user_id=%s",
+            user_id
+        )
+
         raise HTTPException(
             status_code=401,
             detail="User not found",
@@ -113,24 +184,41 @@ def get_current_user(
     return user_id
 
 
+# ============================================================
+# 8. ROOT ENDPOINT
+# ============================================================
+
 @app.get("/")
 def root():
+
     return {
         "message": "Welcome to Sentinel Bank API",
         "status": "running",
-        "version": "2.0.0"
+        "version": "2.1.0"
     }
 
 
+# ============================================================
+# 9. USER AUTHENTICATION
+# ============================================================
+
 @app.post("/api/auth/login")
 def login(data: LoginRequest):
+
     for user_id, user in users.items():
 
         if (
             user["username"] == data.username
             and user["password"] == data.password
         ):
+
             token = create_access_token(user_id)
+
+            logger.info(
+                "event=login_success user_id=%s username=%s",
+                user_id,
+                user["username"]
+            )
 
             return {
                 "access_token": token,
@@ -138,30 +226,65 @@ def login(data: LoginRequest):
                 "expires_in": JWT_EXPIRE_MINUTES * 60
             }
 
+    # %r safely represents unusual characters in the username.
+    # Limit its length to avoid oversized log entries.
+
+    logger.warning(
+        "event=login_failed username=%r",
+        data.username[:64]
+    )
+
     raise HTTPException(
         status_code=401,
         detail="Incorrect username or password"
     )
 
 
+# ============================================================
+# 10. ACCOUNT ACCESS CONTROL
+# ============================================================
+
 @app.get("/api/accounts/{account_id}")
 def get_account(
     account_id: int,
     current_user_id: int = Depends(get_current_user)
 ):
+
     account = accounts.get(account_id)
 
     if account is None:
+
+        logger.warning(
+            "event=account_not_found user_id=%s account_id=%s",
+            current_user_id,
+            account_id
+        )
+
         raise HTTPException(
             status_code=404,
             detail="Account not found"
         )
 
-    # Перевірка прав доступу до конкретного рахунку
+    # Object-Level Authorization:
+    # A user can access only their own account.
+
     if account["owner_id"] != current_user_id:
+
+        logger.warning(
+            "event=account_access_denied user_id=%s account_id=%s",
+            current_user_id,
+            account_id
+        )
+
         raise HTTPException(
             status_code=404,
             detail="Account not found"
         )
+
+    logger.info(
+        "event=account_access_success user_id=%s account_id=%s",
+        current_user_id,
+        account_id
+    )
 
     return account
